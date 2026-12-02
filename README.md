@@ -16,10 +16,11 @@ docker compose up --build      # 打开 http://localhost:8000
 | 文件 | 内容 |
 | --- | --- |
 | `data/disk.img` | 定长盘面（默认 8192 字节，`DISK_BYTES` 可调） |
-| `data/state.db` | SQLite（WAL）：锁、移交账本、暂停写入、各请求的结果缓存 |
+| `data/state.db` | SQLite（WAL）：锁、移交账本、暂停写入（只存文本+`pad_byte`）、各请求的结果缓存 |
 
 页面提供申领锁、写盘、读回、暂停写入、继续、移交尾段、移交记录与按序号
-回放锁面。所有动作也可以在命令行用 `curl` 完成，见下文。
+回放锁面，并可在「抽查字节」面板对盘面任意区间做裸读抽查。所有动作也可以
+在命令行用 `curl` 完成，见下文。
 
 ## 核心语义
 
@@ -40,6 +41,20 @@ docker compose up --build      # 打开 http://localhost:8000
 
 * 只要范围碰到已移交的字节 → 整笔退回（`status: returned`），不写任何字节；
 * 范围完全落在自己当前锁区内 → 写盘；重复继续只返回原结果。
+
+**长不可读区间的定长填充（text + pad_byte）**：恢复程序遇到源盘读不出的长
+区间时，用一段短文本（按 UTF-8 编码）加一个固定填充字节补齐整个范围。
+`pad_byte` 取 `0..255`，**零是合法填充值**；文本恰好填满区间时无需填充。
+
+* 普通写入与暂停续写都走**分块流式落盘**：填充尾段按 64 KiB（`WRITE_CHUNK`）
+  逐块生成、逐块写入，区间再长，单笔操作的额外内存也有固定上限。
+* 新登记的暂停写入，账本里**只存实际文本和 `pad_byte`**，正文存储量只随文本
+  长度增长；续写时才在固定缓冲里重建填充尾段，重启后照样能续写。
+* 旧卷里已经把整段正文展开存好的暂停记录，启动时自动补一列 `pad_byte`
+  （`ALTER TABLE … ADD COLUMN`，老行不动），标记为「已展开」，续写时走同一条
+  固定缓冲分块路径。
+* 真正写盘前，按**当时**的锁面核对整个区间；移交后只要有一个字节超出当前锁区，
+  整笔续写退回，盘面一个字节都不变。
 
 ## HTTP 接口
 
@@ -83,11 +98,33 @@ curl -sX POST localhost:8000/api/leases/1/handoff -H 'Content-Type: application/
   -d '{"to_client":"B","split":384,"request_id":"H1"}'
 ```
 
-`scripts/demo_handoff.py` 把上面这条链路连同暂停/继续跑一遍：
+`scripts/demo_handoff.py` 把上面这条链路连同暂停/继续、长区间定长填充跑一遍：
 
 ```bash
-docker compose up -d && python3 scripts/demo_handoff.py http://127.0.0.1:8000
+# 演示里有一段 200000 字节的长填充，盘面要够大
+DISK_BYTES=262144 docker compose up -d --build
+python3 scripts/demo_handoff.py http://127.0.0.1:8000
 ```
+
+## 定长填充与内存上限
+
+`/api/writes`、`/api/holds` 同时接受 `data_hex` 或 `text`：
+
+```jsonc
+// text 按 UTF-8 写入；不足 16 字节的部分用 pad_byte=0 补齐
+{"lo": 0, "hi": 16, "text": "恢复", "pad_byte": 0, "request_id": "w1"}
+// 非零填充
+{"lo": 16, "hi": 4096, "text": "HEAD", "pad_byte": 85, "request_id": "w2"}
+```
+
+* 填充段不会被整体展开：服务端用 `Payload.chunks()` 按 64 KiB 分块生成、
+  分块 `write()` 并在同一事务里 `fsync`；用 128 KiB 到 16 MiB 的区间实测，
+  进程峰值 RSS 基本不变（约 31 MiB，差额百 KiB 内）。
+* 暂停写入落库时，`holds.payload` 只保存 UTF-8 文本，另起一列
+  `holds.pad_byte` 记录填充值；`/api/holds` 与 `/api/status` 会返回
+  `stored_bytes`（实际存储正文长度）和 `pad_byte`（旧展开记录为 `null`）。
+* 老版本卷（无 `pad_byte` 列、暂停正文已整段展开）启动即自动迁移，老行保持
+  原样，续写时通过同一个 64 KiB 缓冲分块写出。
 
 ## 一致性
 
@@ -118,4 +155,6 @@ python3 -m pytest -q
   `/api/status` 的 `held` 列表里找。
 * **容量**：盘面固定 `DISK_BYTES`，不支持热扩容；盘面被改大小时服务启动
   会报错，需显式迁移。
+* **`data_hex` 仍按请求体原样上送**：定长内存上限保证的是服务端落盘与暂停
+  账本；显式十六进制报文本身就要带全部字节，超大段请用 `text`+`pad_byte`。
 * 前端只做操作台，没有登录与操作审计（交接记录在日志里，但没有操作人字段）。

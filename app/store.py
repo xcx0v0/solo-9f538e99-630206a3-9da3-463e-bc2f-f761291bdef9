@@ -22,7 +22,11 @@ Lease semantics
   Other writes and handoffs proceed while it waits.  On continue, the range is
   re-checked against the *current* lease map: a handoff that moved any of its
   bytes makes it return unapplied; a range still fully inside the caller's
-  current lease is written.
+  current lease is written.  A text+``pad_byte`` hold stores only the text and
+  the pad value: the pad tail is regenerated in fixed-size chunks, so neither
+  ledger size nor write-time memory grows with the padded length.  Holds from
+  older releases that stored the fully expanded body are resumed through the
+  same chunked path.
 """
 
 from __future__ import annotations
@@ -68,6 +72,52 @@ def _hex(data: bytes) -> str:
 
 def _ascii(data: bytes) -> str:
     return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+
+# Fixed upper bound on the extra memory any single write needs.  Payloads are
+# streamed to the image in chunks of this size, however long the range is:
+# a padded hold stores only its text, and the pad tail is generated one chunk
+# at a time instead of being materialised first.
+WRITE_CHUNK = 1 << 16  # 64 KiB
+
+
+@dataclass(frozen=True)
+class Payload:
+    """Description of what a write puts into ``[lo, hi)``.
+
+    Two shapes, both bounded in size:
+
+    * ``kind="bytes"``: an explicit blob (``data_hex``, or a legacy hold whose
+      full body was expanded before this schema existed);
+    * ``kind="padded"``: UTF-8 text followed by a repeated pad byte, which is
+      generated lazily.  Only the text is ever stored.
+    """
+
+    kind: str
+    lo: int
+    hi: int
+    data: bytes = b""
+    pad_byte: int = 0
+
+    @property
+    def length(self) -> int:
+        return self.hi - self.lo
+
+    def chunks(self) -> Iterator[bytes]:
+        """Yield the payload in fixed-size chunks without expanding the pad."""
+        length = self.length
+        if self.kind == "bytes":
+            view = memoryview(self.data)
+            for start in range(0, length, WRITE_CHUNK):
+                yield view[start : start + WRITE_CHUNK]
+            return
+        # padded: text first, then the pad tail, one bounded buffer at a time
+        text = self.data
+        if text:
+            yield text  # the stored text itself, never the whole padded range
+        pad_len = length - len(text)
+        for start in range(0, pad_len, WRITE_CHUNK):
+            yield bytes([self.pad_byte]) * min(WRITE_CHUNK, pad_len - start)
 
 
 @dataclass(frozen=True)
@@ -134,7 +184,9 @@ CREATE TABLE IF NOT EXISTS holds (
     lease_id     INTEGER NOT NULL,
     lo           INTEGER NOT NULL,
     hi           INTEGER NOT NULL,
-    payload      BLOB NOT NULL,
+    payload      BLOB NOT NULL,            -- explicit blob, or UTF-8 text only
+    pad_byte     INTEGER,                  -- NULL: payload is the full body;
+                                           -- set:  payload = text + pad tail
     result       TEXT,                     -- NULL while held
     created_at   REAL NOT NULL
 );
@@ -206,6 +258,7 @@ class Store:
             conn = self._connect()
             try:
                 conn.executescript(SCHEMA)
+                self._migrate(conn)
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key='disk_bytes'"
                 ).fetchone()
@@ -221,6 +274,23 @@ class Store:
                     )
             finally:
                 conn.close()
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Bring older ledgers up to the current shape without touching rows.
+
+        Volumes created before streaming holds stored the fully expanded body
+        in ``holds.payload`` and have no ``pad_byte`` column.  Adding a nullable
+        column keeps every old row readable: ``pad_byte IS NULL`` marks an
+        already-expanded body, which is then resumed through the same fixed
+        buffer as everything else.
+        """
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(holds)").fetchall()
+        }
+        if "pad_byte" not in cols:
+            conn.execute("ALTER TABLE holds ADD COLUMN pad_byte INTEGER")
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -308,33 +378,71 @@ class Store:
             )
 
     @staticmethod
-    def _payload(lo: int, hi: int, body: dict[str, Any]) -> bytes:
+    def _pad_byte(body: dict[str, Any]) -> int | None:
+        pad = body.get("pad_byte")
+        if pad is None:
+            return None
+        if isinstance(pad, bool) or not isinstance(pad, int) or not 0 <= pad <= 255:
+            raise BadRequest("pad_byte must be a byte value (0..255)")
+        return pad
+
+    def _payload(self, lo: int, hi: int, body: dict[str, Any]) -> Payload:
+        """Describe the write without expanding a long pad tail.
+
+        ``text`` is encoded as UTF-8 and, when shorter than the range, the
+        remaining bytes are described as a repeated pad byte (zero included).
+        The descriptor stores only the text; padding is generated in fixed
+        chunks at write time.
+        """
         length = hi - lo
         if body.get("data_hex") is not None:
             try:
                 data = bytes.fromhex(str(body["data_hex"]))
             except ValueError as exc:
                 raise BadRequest(f"data_hex is not valid hex: {exc}") from exc
-        elif body.get("text") is not None:
-            data = str(body["text"]).encode("utf-8")
-            pad = body.get("pad_byte")
-            if len(data) < length and pad is not None:
-                if not isinstance(pad, int) or not 0 <= pad <= 255:
-                    raise BadRequest("pad_byte must be a byte value")
-                data = data + bytes([pad]) * (length - len(data))
-        else:
-            raise BadRequest("provide data_hex or text")
-        if len(data) != length:
-            raise BadRequest(
-                f"payload is {len(data)} bytes but range [{lo}, {hi}) needs "
-                f"{length}; use data_hex or pad_byte"
-            )
-        return data
+            if len(data) != length:
+                raise BadRequest(
+                    f"payload is {len(data)} bytes but range [{lo}, {hi}) needs "
+                    f"{length}; use data_hex or text with pad_byte"
+                )
+            return Payload(kind="bytes", lo=lo, hi=hi, data=data)
+        if body.get("text") is not None:
+            text = str(body["text"]).encode("utf-8")
+            pad = self._pad_byte(body)
+            if len(text) > length:
+                raise BadRequest(
+                    f"text encodes to {len(text)} bytes but range [{lo}, {hi}) "
+                    f"needs {length}"
+                )
+            if pad is not None and len(text) < length:
+                return Payload(
+                    kind="padded", lo=lo, hi=hi, data=text, pad_byte=pad
+                )
+            if len(text) != length:
+                raise BadRequest(
+                    f"text is {len(text)} bytes but range [{lo}, {hi}) needs "
+                    f"{length}; add pad_byte to fill the remaining bytes"
+                )
+            return Payload(kind="bytes", lo=lo, hi=hi, data=text)
+        raise BadRequest("provide data_hex or text")
 
-    def _write_disk(self, lo: int, payload: bytes) -> None:
+    def _write_stream(self, lo: int, payload: Payload) -> None:
+        """Stream a payload onto the image through one fixed-size buffer.
+
+        Whatever the range length, at most ``WRITE_CHUNK`` bytes (plus the
+        stored text, which is itself bounded by the request's actual text)
+        are resident at once.
+        """
+        offset = lo
         with open(self.disk_path, "r+b") as fh:
-            fh.seek(lo)
-            fh.write(payload)
+            for chunk in payload.chunks():
+                fh.seek(offset)
+                fh.write(chunk)
+                offset += len(chunk)
+            if offset != payload.hi:
+                raise RuntimeError(
+                    f"payload underrun: wrote to {offset}, expected {payload.hi}"
+                )
             fh.flush()
             os.fsync(fh.fileno())
 
@@ -610,7 +718,10 @@ class Store:
                     "lease": lease.as_dict(),
                 }
             else:
-                self._write_disk(lo, payload)
+                # The whole range was just checked against the current lease
+                # map; stream it through the fixed buffer inside the same
+                # transaction that holds SQLite's write lock.
+                self._write_stream(lo, payload)
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -682,6 +793,10 @@ class Store:
                 result["replayed"] = True
                 return result
             lease = self._require_live_lease(conn, lease_id)
+            # For padded writes only the text is durable; the pad tail is
+            # regenerated in fixed chunks on continue, so a hold over a huge
+            # unreadable interval costs only the actual text in storage.
+            stored, pad_value = self._stored_payload(payload)
             if not self._exclusive(conn, lease, lo, hi):
                 result = {
                     "replayed": False,
@@ -693,13 +808,14 @@ class Store:
                 }
                 conn.execute(
                     "INSERT INTO holds(request_id, lease_id, lo, hi, payload, "
-                    "result, created_at) VALUES(?,?,?,?,?,?,?)",
+                    "pad_byte, result, created_at) VALUES(?,?,?,?,?,?,?,?)",
                     (
                         request_id,
                         lease_id,
                         lo,
                         hi,
-                        payload,
+                        stored,
+                        pad_value,
                         json.dumps(result),
                         time.time(),
                     ),
@@ -707,8 +823,8 @@ class Store:
                 return result
             conn.execute(
                 "INSERT INTO holds(request_id, lease_id, lo, hi, payload, "
-                "result, created_at) VALUES(?,?,?,?,?,NULL,?)",
-                (request_id, lease_id, lo, hi, payload, time.time()),
+                "pad_byte, result, created_at) VALUES(?,?,?,?,?,?,NULL,?)",
+                (request_id, lease_id, lo, hi, stored, pad_value, time.time()),
             )
             return {
                 "replayed": False,
@@ -720,21 +836,56 @@ class Store:
                 "handoffs may proceed",
             }
 
+    @staticmethod
+    def _stored_payload(payload: Payload) -> tuple[bytes, int | None]:
+        """What goes into ``holds.payload`` / ``holds.pad_byte``."""
+        if payload.kind == "padded":
+            return payload.data, payload.pad_byte
+        return payload.data, None
+
+    @staticmethod
+    def _held_payload(row: sqlite3.Row) -> Payload:
+        """Rebuild a streaming descriptor from a stored hold.
+
+        Rows written by older releases have ``pad_byte IS NULL`` and carry the
+        fully expanded body; they are streamed through the same fixed buffer.
+        """
+        lo, hi = row["lo"], row["hi"]
+        data = bytes(row["payload"])
+        pad = row["pad_byte"]
+        if pad is None:
+            if len(data) != hi - lo:
+                raise StoreError(
+                    f"held write {row['request_id']} is corrupt: stored body is "
+                    f"{len(data)} bytes but range [{lo}, {hi}) needs {hi - lo}"
+                )
+            return Payload(kind="bytes", lo=lo, hi=hi, data=data)
+        if not 0 <= pad <= 255 or len(data) > hi - lo:
+            raise StoreError(
+                f"held write {row['request_id']} is corrupt: text/pad metadata "
+                "does not match its range"
+            )
+        return Payload(kind="padded", lo=lo, hi=hi, data=data, pad_byte=pad)
+
     def held(self) -> dict[str, Any]:
         with self._rd() as conn:
             rows = conn.execute(
                 "SELECT * FROM holds WHERE result IS NULL ORDER BY rowid"
             ).fetchall()
             return {
-                "held": [
-                    {
-                        "request_id": r["request_id"],
-                        "lease_id": r["lease_id"],
-                        "range": [r["lo"], r["hi"]],
-                    }
-                    for r in rows
-                ]
+                "held": [self._held_summary(r) for r in rows]
             }
+
+    @staticmethod
+    def _held_summary(row: sqlite3.Row) -> dict[str, Any]:
+        # ``pad_byte is None`` marks a fully expanded body from an old release.
+        return {
+            "request_id": row["request_id"],
+            "lease_id": row["lease_id"],
+            "range": [row["lo"], row["hi"]],
+            "stored_bytes": len(row["payload"]),
+            "pad_byte": row["pad_byte"],
+        }
 
     def continue_hold(self, request_id: str) -> dict[str, Any]:
         with self._tx() as conn:
@@ -750,18 +901,10 @@ class Store:
 
             lo, hi = row["lo"], row["hi"]
             lease = self._get_lease(conn, row["lease_id"])
-            if self._exclusive(conn, lease, lo, hi):
-                self._write_disk(lo, row["payload"])
-                result = {
-                    "replayed": False,
-                    "request_id": request_id,
-                    "lease_id": lease.lease_id,
-                    "range": [lo, hi],
-                    "status": "written",
-                    "reason": None,
-                    "lease": lease.as_dict(),
-                }
-            else:
+            # Re-check the *whole* range against the current lease map before
+            # the first byte touches the image: any byte outside the caller's
+            # current lock returns the entire write and leaves the disk alone.
+            if not self._exclusive(conn, lease, lo, hi):
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -769,6 +912,19 @@ class Store:
                     "range": [lo, hi],
                     "status": "returned",
                     "reason": self._outside_reason(conn, lease, lo, hi),
+                    "lease": lease.as_dict(),
+                }
+            else:
+                # Compact holds regenerate their pad tail here; legacy expanded
+                # bodies take the same fixed-buffer streaming path.
+                self._write_stream(lo, self._held_payload(row))
+                result = {
+                    "replayed": False,
+                    "request_id": request_id,
+                    "lease_id": lease.lease_id,
+                    "range": [lo, hi],
+                    "status": "written",
+                    "reason": None,
                     "lease": lease.as_dict(),
                 }
             conn.execute(
@@ -870,11 +1026,7 @@ class Store:
                 for r in conn.execute("SELECT * FROM handoffs ORDER BY id").fetchall()
             ]
             held = [
-                {
-                    "request_id": r["request_id"],
-                    "lease_id": r["lease_id"],
-                    "range": [r["lo"], r["hi"]],
-                }
+                self._held_summary(r)
                 for r in conn.execute(
                     "SELECT * FROM holds WHERE result IS NULL ORDER BY rowid"
                 ).fetchall()

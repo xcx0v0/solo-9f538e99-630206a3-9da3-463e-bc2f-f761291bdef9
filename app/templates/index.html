@@ -46,8 +46,8 @@
       <label>锁号 <input name="lease_id" type="number" min="1" required></label>
       <label>lo <input name="lo" type="number" min="0" required></label>
       <label>hi <input name="hi" type="number" min="0" required></label>
-      <label>内容 <input name="text" placeholder="短文本，自动补 pad"></label>
-      <label>pad 字节 <input name="pad_byte" type="number" min="0" max="255" value="46"></label>
+      <label>内容 <input name="text" placeholder="短文本，按 UTF-8 写入"></label>
+      <label>pad 字节 0..255（留空不补） <input name="pad_byte" type="number" min="0" max="255" value="46" placeholder="留空"></label>
       <label>请求号 <input name="request_id" placeholder="自动生成"></label>
       <label class="check"><input name="hold" type="checkbox"> 停在落盘前</label>
       <button type="submit">写入</button>
@@ -55,7 +55,7 @@
     <div id="write-out" class="out"></div>
     <h3>暂停中的写入</h3>
     <table id="hold-table">
-      <thead><tr><th>请求号</th><th>锁号</th><th>区间</th><th></th></tr></thead>
+      <thead><tr><th>请求号</th><th>锁号</th><th>区间</th><th>已存正文 / 填充</th><th></th></tr></thead>
       <tbody></tbody>
     </table>
   </section>
@@ -81,6 +81,16 @@
       <button type="submit">读回</button>
     </form>
     <pre id="read-out" class="out"></pre>
+  </section>
+
+  <section class="panel wide">
+    <h2>抽查字节（裸读盘面，无需锁）</h2>
+    <form id="spot-form" class="grid">
+      <label>lo <input name="lo" type="number" min="0" required></label>
+      <label>hi <input name="hi" type="number" min="1" required></label>
+      <button type="submit">抽查</button>
+    </form>
+    <pre id="spot-out" class="out"></pre>
   </section>
 
   <section class="panel wide">

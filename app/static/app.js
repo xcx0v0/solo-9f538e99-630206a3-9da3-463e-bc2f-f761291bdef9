@@ -90,14 +90,18 @@
     tbody.innerHTML = "";
     if (!data.held.length) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td colspan="4" class="dim">没有暂停中的写入</td>`;
+      tr.innerHTML = `<td colspan="5" class="dim">没有暂停中的写入</td>`;
       tbody.appendChild(tr);
       return;
     }
     for (const h of data.held) {
       const tr = document.createElement("tr");
+      const pad = h.pad_byte === null || h.pad_byte === undefined
+        ? "整段已展开（旧记录）"
+        : `正文 ${h.stored_bytes}B · pad 0x${h.pad_byte.toString(16).padStart(2, "0")}`;
       tr.innerHTML = `<td>${h.request_id}</td><td class="mono">${h.lease_id}</td>
-        <td class="mono">[${h.range[0]}, ${h.range[1]})</td><td></td>`;
+        <td class="mono">[${h.range[0]}, ${h.range[1]})</td>
+        <td class="mono">${pad}</td><td></td>`;
       const btn = document.createElement("button");
       btn.textContent = "继续";
       btn.className = "ghost";
@@ -197,7 +201,10 @@
     };
     if (f.text.value.trim()) {
       payload.text = f.text.value;
-      payload.pad_byte = Number(f.pad_byte.value);
+      // Empty pad field means "no padding"; 0 is a valid, explicit pad byte.
+      if (f.pad_byte.value.trim() !== "") {
+        payload.pad_byte = Number(f.pad_byte.value);
+      }
     } else {
       payload.data_hex = "00".repeat(payload.hi - payload.lo);
     }
@@ -235,6 +242,16 @@
         `/api/leases/${f.lease_id.value}/read?lo=${f.lo.value}&hi=${f.hi.value}`);
       show($("#read-out"), out, "ok");
     } catch (e) { show($("#read-out"), e.data || e.message, "bad"); }
+  });
+
+  $("#spot-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = ev.target;
+    try {
+      const out = await api("GET",
+        `/api/disk?lo=${f.lo.value}&hi=${f.hi.value}`);
+      show($("#spot-out"), out, "ok");
+    } catch (e) { show($("#spot-out"), e.data || e.message, "bad"); }
   });
 
   $("#history-form").addEventListener("submit", async (ev) => {
