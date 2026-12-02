@@ -1,0 +1,17 @@
+services:
+  disk:
+    build: .
+    image: twin-recovery-disk:local
+    container_name: twin-recovery-disk
+    ports:
+      - "8000:8000"
+    environment:
+      DATA_DIR: /data
+      DISK_BYTES: "8192"
+      PORT: "8000"
+    volumes:
+      - disk-data:/data
+    restart: unless-stopped
+
+volumes:
+  disk-data:

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双路恢复 · 定长虚拟盘租约台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>双路恢复 · 定长虚拟盘租约台</h1>
+  <p class="sub">两路客户端申领排他字节范围锁，凭锁写盘；尾段可移交，落盘前可暂停。
+    磁盘 <strong>{{ disk_bytes }}</strong> 字节。</p>
+</header>
+
+<main>
+  <section class="panel" id="leases-panel">
+    <h2>锁与区间</h2>
+    <div class="toolbar">
+      <button id="refresh">刷新</button>
+      <span id="conn" class="pill">连接中…</span>
+    </div>
+    <div id="lease-bar" class="bar" aria-label="锁区间图层"></div>
+    <table id="lease-table">
+      <thead><tr><th>锁号</th><th>客户端</th><th>当前区间</th><th>原始区间</th><th>状态</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <div id="tail-box" class="tail"></div>
+  </section>
+
+  <section class="panel">
+    <h2>申领锁</h2>
+    <form id="acquire-form" class="grid">
+      <label>客户端 <input name="client_id" value="A" required></label>
+      <label>起始 lo <input name="lo" type="number" min="0" value="0" required></label>
+      <label>结束 hi <input name="hi" type="number" min="1" value="4096" required></label>
+      <label>请求号 <input name="request_id" placeholder="自动生成"></label>
+      <button type="submit">申领</button>
+    </form>
+    <div id="acquire-out" class="out"></div>
+  </section>
+
+  <section class="panel">
+    <h2>写盘 / 落盘前暂停</h2>
+    <form id="write-form" class="grid">
+      <label>锁号 <input name="lease_id" type="number" min="1" required></label>
+      <label>lo <input name="lo" type="number" min="0" required></label>
+      <label>hi <input name="hi" type="number" min="0" required></label>
+      <label>内容 <input name="text" placeholder="短文本，自动补 pad"></label>
+      <label>pad 字节 <input name="pad_byte" type="number" min="0" max="255" value="46"></label>
+      <label>请求号 <input name="request_id" placeholder="自动生成"></label>
+      <label class="check"><input name="hold" type="checkbox"> 停在落盘前</label>
+      <button type="submit">写入</button>
+    </form>
+    <div id="write-out" class="out"></div>
+    <h3>暂停中的写入</h3>
+    <table id="hold-table">
+      <thead><tr><th>请求号</th><th>锁号</th><th>区间</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="panel">
+    <h2>移交尾段</h2>
+    <form id="handoff-form" class="grid">
+      <label>原锁号 <input name="lease_id" type="number" min="1" required></label>
+      <label>接手客户端 <input name="to_client" value="B" required></label>
+      <label>切点 split <input name="split" type="number" min="0" required></label>
+      <label>请求号 <input name="request_id" placeholder="自动生成"></label>
+      <button type="submit">移交</button>
+    </form>
+    <div id="handoff-out" class="out"></div>
+  </section>
+
+  <section class="panel wide">
+    <h2>读回</h2>
+    <form id="read-form" class="grid">
+      <label>锁号 <input name="lease_id" type="number" min="1" required></label>
+      <label>lo <input name="lo" type="number" min="0" required></label>
+      <label>hi <input name="hi" type="number" min="0" required></label>
+      <button type="submit">读回</button>
+    </form>
+    <pre id="read-out" class="out"></pre>
+  </section>
+
+  <section class="panel wide">
+    <h2>移交记录 / 回放</h2>
+    <div id="handoff-log" class="log"></div>
+    <form id="history-form" class="grid">
+      <label>回放到序号 seq <input name="seq" type="number" min="0"></label>
+      <button type="submit">查看</button>
+      <button type="button" id="history-now">回到最新</button>
+    </form>
+    <h3>当前锁面（只读推演）</h3>
+    <div id="history-log" class="log"></div>
+    <pre id="history-out" class="out"></pre>
+  </section>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
